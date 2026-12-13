@@ -17,6 +17,7 @@ import html
 from pathlib import Path
 from typing import Any
 from typing import Literal
+from weakref import WeakKeyDictionary
 
 from amplifier_core import HookResult
 
@@ -106,6 +107,24 @@ class RustCheckHooks:
 
         # Track file state for progress tracking
         self._file_states: dict[str, FileCheckState] = {}
+        # Call identities expire on cancellation even when tool:post never runs.
+        self.patch_writes: WeakKeyDictionary = WeakKeyDictionary()
+        self.coordinator: Any = None
+
+    def _active_patch(self):
+        dispatch = self.coordinator.get_capability("tools.dispatch") if self.coordinator else None
+        observe = getattr(dispatch, "current_call", None)
+        call = observe(self.coordinator) if callable(observe) else None
+        return call if call is not None and call.name == "apply_patch" else None
+
+    async def observe_patch(self, event: str, data: dict[str, Any]) -> HookResult:
+        """Remember only committed Rust destinations owned by the live patch call."""
+        path = data.get("written_path")
+        if self.enabled and isinstance(path, str) and self._matches_patterns(path) and Path(path).is_absolute():
+            call = self._active_patch()
+            if call is not None:
+                self.patch_writes.setdefault(call.identity, {})[path] = None
+        return HookResult(action="continue")
 
     def _matches_patterns(self, file_path: str) -> bool:
         """Check if file path matches any configured pattern."""
@@ -159,9 +178,15 @@ class RustCheckHooks:
             "lint_warnings": [],
             "style_issues": [],
             "stubs": [],
+            "structure": [],
         }
         for issue in issues:
-            if issue.source == "cargo-check" and issue.severity == Severity.ERROR:
+            if issue.source == "structure" or issue.code in {
+                "clippy::cognitive_complexity",
+                "clippy::too_many_lines",
+            }:
+                categories["structure"].append(issue)
+            elif issue.source == "cargo-check" and issue.severity == Severity.ERROR:
                 categories["compile_errors"].append(issue)
             elif issue.source == "stub-check":
                 categories["stubs"].append(issue)
@@ -180,6 +205,7 @@ class RustCheckHooks:
         lint_warnings = len(categories["lint_warnings"])
         style_issues = len(categories["style_issues"])
         stubs = len(categories["stubs"])
+        structure = len(categories["structure"])
 
         if compile_errors:
             parts.append(f"{compile_errors} compile error{'s' if compile_errors != 1 else ''}")
@@ -189,6 +215,8 @@ class RustCheckHooks:
             parts.append(f"{style_issues} style issue{'s' if style_issues != 1 else ''}")
         if stubs:
             parts.append(f"{stubs} stub{'s' if stubs != 1 else ''}")
+        if structure:
+            parts.append(f"{structure} complexity/size finding{'s' if structure != 1 else ''}")
         return ", ".join(parts) if parts else "no issues"
 
     def _get_severity_icon(self, result: CheckResult, categories: dict[str, list[Issue]]) -> str:
@@ -272,13 +300,21 @@ class RustCheckHooks:
     async def handle_tool_post(self, event: str, data: dict[str, Any]) -> HookResult:
         """Handle post-tool-use events to check Rust files.
 
-        Triggers on: write_file, edit_file, Write, Edit, MultiEdit
+        Triggers on: write_file, edit_file, Write, Edit, MultiEdit, apply_patch
         """
         if not self.enabled:
             return HookResult(action="continue")
 
         tool_name = data.get("tool_name", "")
         write_tools = ["write_file", "edit_file", "Write", "Edit", "MultiEdit"]
+
+        if tool_name == "apply_patch":
+            call = self._active_patch()
+            if call is None or call.call_id != data.get("tool_call_id"):
+                return HookResult(action="continue")
+            # A failed multi-file patch can still have committed destinations.
+            paths = [p for p in self.patch_writes.pop(call.identity, {}) if Path(p).is_file()]
+            return self._check_paths(paths) if paths else HookResult(action="continue")
 
         if tool_name not in write_tools:
             return HookResult(action="continue")
@@ -316,36 +352,36 @@ class RustCheckHooks:
             self._file_states.pop(str(checked_path.resolve()), None)
             return HookResult(action="continue")
 
+        return self._check_paths([str(checked_path.resolve())], display_path=self._get_relative_path(file_path))
+
+    def _check_paths(self, paths: list[str], display_path: str | None = None) -> HookResult:
+        """Check committed paths together, keeping patch feedback in one message."""
         result = check_files(
-            [checked_path],
+            paths,
             config=self.check_config,
             workspace_root=self.working_dir,
         )
         visible_issues = self._filter_by_level(result.issues)
         if result.issues and not visible_issues:
             # An excluded/filtered analysis must not be presented as a clean pass.
-            self._file_states.pop(str(checked_path.resolve()), None)
+            for path in paths:
+                self._file_states.pop(str(Path(path).resolve()), None)
             return HookResult(action="continue")
         result.issues = visible_issues
 
-        display_path = self._get_relative_path(file_path)[:400]
-        file_state = self._get_file_state(file_path)
-        digest = hashlib.sha256()
-        for issue in result.issues:
-            digest.update(
-                repr(
-                    (
-                        issue.file,
-                        issue.line,
-                        issue.column,
-                        issue.code,
-                        issue.message,
-                        issue.severity.value,
-                        issue.source,
-                    )
-                ).encode()
-            )
-        fingerprint = digest.hexdigest()
+        if len(paths) == 1:
+            display_path = (display_path or self._get_relative_path(paths[0]))[:400]
+            file_state = self._get_file_state(paths[0])
+        else:
+            display_path = f"{len(paths)} patched Rust files"
+            # Keep multi-file fingerprints bounded alongside individual file states.
+            patch_key = hashlib.sha256(repr(sorted(paths)).encode()).hexdigest()
+            file_state = self._get_file_state(f".rust-check-patch-{patch_key}")
+        fingerprint = hashlib.sha256(
+            repr(
+                sorted((i.file, i.line, i.column, i.code, i.message, i.severity.value, i.source) for i in result.issues)
+            ).encode()
+        ).hexdigest()
         unchanged = file_state.fingerprint == fingerprint
         file_state.fingerprint = fingerprint
         prev_errors, prev_warnings = file_state.update(result.error_count, result.warning_count)
@@ -382,18 +418,18 @@ class RustCheckHooks:
                 for issue in result.issues
             ):
                 context_lines.append(
-                    "Size/complexity warnings are review prompts, not requirements to split cohesive code."
+                    "Complexity/size warnings are review prompts; preserve cohesive design rather than chasing scores."
                 )
             for issue in result.issues[:10]:
                 context_lines.append(
                     f"- {issue.file[:400]}:{issue.line}:{issue.column}: [{issue.code[:120]}] "
-                    f"{issue.message[:self.max_context_chars]}"
+                    f"{issue.message[: self.max_context_chars]}"
                 )
             if len(result.issues) > 10:
                 context_lines.append(f"  ... and {len(result.issues) - 10} more issues")
 
             prefix = (
-                '<system-reminder source="hooks-rust-check">\n' '<untrusted-rust-diagnostics encoding="xml-escaped">\n'
+                '<system-reminder source="hooks-rust-check">\n<untrusted-rust-diagnostics encoding="xml-escaped">\n'
             )
             suffix = "\n</untrusted-rust-diagnostics>\n</system-reminder>"
             budget = self.max_context_chars - len(prefix) - len(suffix)
@@ -440,6 +476,8 @@ async def mount(coordinator: Any, config: dict[str, Any] | None = None) -> dict[
 
     hooks = RustCheckHooks(config, working_dir=working_dir)
 
+    hooks.coordinator = coordinator
+    coordinator.hooks.register("apply-patch:applied", hooks.observe_patch, priority=15, name="rust-check")
     coordinator.hooks.register(
         "tool:post",
         hooks.handle_tool_post,
@@ -449,7 +487,7 @@ async def mount(coordinator: Any, config: dict[str, Any] | None = None) -> dict[
 
     return {
         "name": "hooks-rust-check",
-        "version": "0.4.1",
+        "version": "0.4.2",
         "provides": ["rust_check_hook"],
         "config": {
             "enabled": hooks.enabled,

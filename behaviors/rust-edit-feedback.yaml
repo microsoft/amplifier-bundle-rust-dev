@@ -1,0 +1,11 @@
+bundle:
+  name: rust-edit-feedback
+  version: 0.4.2
+  description: Fast advisory feedback for edited Rust files
+
+hooks:
+  - module: hooks-rust-check
+    source: ../modules/hooks-rust-check
+    config:
+      checks: [structure]
+      show_clean: false

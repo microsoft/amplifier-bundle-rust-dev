@@ -1,15 +1,19 @@
 [project]
 name = "amplifier-module-tool-rust-check"
-version = "0.4.1"
+version = "0.4.2"
 description = "Rust code quality check tool for Amplifier agents"
 requires-python = ">=3.11"
-# No runtime dependencies - amplifier-core and amplifier-bundle-rust-dev
-# are peer dependencies provided by the host application
-dependencies = []
+# amplifier-core is supplied by the host; install the matching shared checker.
+dependencies = [
+    "amplifier-bundle-rust-dev @ git+https://github.com/microsoft/amplifier-bundle-rust-dev@v0.4.2",
+]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["amplifier_module_tool_rust_check"]
