@@ -162,6 +162,37 @@ class TestRustQualityBehavior:
         }
 
 
+class TestRustEditFeedbackBehavior:
+    """The default-on profile adds only fast, non-executing, quiet feedback."""
+
+    def test_edit_feedback_is_hook_only_and_quiet(self):
+        behavior = yaml.safe_load((ROOT / "behaviors" / "rust-edit-feedback.yaml").read_text())
+        assert behavior["bundle"] == {
+            "name": "rust-edit-feedback",
+            "version": VERSION,
+            "description": "Fast advisory feedback for edited Rust files",
+        }
+        assert set(behavior) == {"bundle", "hooks"}
+        assert behavior["hooks"] == [
+            {
+                "module": "hooks-rust-check",
+                "source": "../modules/hooks-rust-check",
+                "config": {"checks": ["structure"], "show_clean": False},
+            }
+        ]
+        assert (ROOT / "behaviors" / behavior["hooks"][0]["source"] / "pyproject.toml").is_file()
+
+    def test_hook_and_tool_install_matching_shared_checker(self):
+        dependency = (
+            f"amplifier-bundle-rust-dev @ git+https://github.com/microsoft/amplifier-bundle-rust-dev@v{VERSION}"
+        )
+        for module in ("hooks-rust-check", "tool-rust-check"):
+            metadata = tomllib.loads((ROOT / "modules" / module / "pyproject.toml").read_text())
+            assert metadata["project"]["dependencies"] == [dependency]
+            assert metadata["tool"]["hatch"]["metadata"]["allow-direct-references"] is True
+        assert tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["dependencies"] == []
+
+
 # -- Composite behavior tests ---------------------------------------
 
 
@@ -377,6 +408,7 @@ class TestFileStructure:
             "behaviors/rust-dev.yaml",
             "behaviors/rust-lsp.yaml",
             "behaviors/rust-quality.yaml",
+            "behaviors/rust-edit-feedback.yaml",
             "agents/rust-dev.md",
             "agents/code-intel.md",
             "context/rust-dev-instructions.md",

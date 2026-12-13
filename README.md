@@ -52,30 +52,43 @@ differences remain warnings; a failed check is not reported as a clean result.
 
 ```yaml
 includes:
-  - bundle: git+https://github.com/microsoft/amplifier-bundle-rust-dev@v0.4.1
+  - bundle: git+https://github.com/microsoft/amplifier-bundle-rust-dev@v0.4.2
 ```
 
-Install the matching shared library in the Amplifier host's Python environment:
+The hook and tool packages install the matching zero-dependency shared checker
+automatically. To use the checker library directly:
 
 ```sh
-python -m pip install "amplifier-bundle-rust-dev @ git+https://github.com/microsoft/amplifier-bundle-rust-dev@v0.4.1"
+python -m pip install "amplifier-bundle-rust-dev @ git+https://github.com/microsoft/amplifier-bundle-rust-dev@v0.4.2"
 ```
 
-The tool and hook modules use that shared library and the host's existing
-`amplifier-core` as peer dependencies. Including the bundle does not replace this
-host installation requirement. The Git tag distributes bundle content and Python
-source; this release does not require publication to a Python package index.
+The tool and hook modules use the host's existing `amplifier-core` as a peer
+dependency. The Git tag distributes bundle content and Python source; this release
+does not require publication to a Python package index.
 
 ## Fast edit feedback
 
-`v0.4.1` checks the confirmed output path after successful edits, including
-resolved bundle mentions, while retaining support for legacy tool events.
-
 The default hook checks the edited `.rs` file after successful `write_file`,
 `edit_file`, `Write`, `Edit`, or `MultiEdit` events with a `file_path` or `path`.
-It does not interpret `apply_patch`, scan the workspace, or launch Cargo. Legacy
-post-tool events without a success field remain supported; explicit failures
-produce no feedback.
+`v0.4.2` also checks committed `apply_patch` destinations reported by
+`apply-patch:applied`, scoped to the active `tools.dispatch` call identity. A
+multi-file patch produces one feedback message, even on partial failure when a
+Rust destination was committed. Cancelled calls discard unconsumed observations
+when their identities expire. Patch text and intended-but-unwritten paths are
+never analyzed. Confirmed output paths resolve bundle mentions for ordinary edits;
+legacy tool events remain supported. Explicit ordinary edit failures produce no
+feedback. The hook does not scan the workspace or launch Cargo by default.
+
+For quiet, lightweight feedback without the Rust tools, LSP, agents, or stub checks:
+
+```yaml
+includes:
+  - bundle: git+https://github.com/microsoft/amplifier-bundle-rust-dev@v0.4.2#subdirectory=behaviors/rust-edit-feedback.yaml
+```
+
+This behavior selects `checks: [structure]` and `show_clean: false`: clean and
+non-Rust edits stay silent. The existing `rust-quality` behavior retains
+`checks: [stubs, structure]`. Both profiles remain advisory and non-blocking.
 
 `FILE-LENGTH` warns above 500 physical lines. This is a prompt to review a file's
 responsibilities, not a measure of Rust complexity or a requirement to split
